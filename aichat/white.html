@@ -1,0 +1,669 @@
+import pytesseract
+from PIL import ImageGrab, Image, ImageEnhance
+import time
+from datetime import datetime
+import os
+import re
+import threading
+from flask import Flask, render_template_string, jsonify, request
+import webbrowser
+
+class BackgroundTextExtractor:
+    def __init__(self):
+        # Tesseract 경로 설정
+        pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+        
+        # 설치된 언어 확인
+        try:
+            self.available_languages = pytesseract.get_languages()
+            print(f"사용 가능한 언어: {self.available_languages}")
+        except Exception as e:
+            print(f"언어 확인 오류: {e}")
+            self.available_languages = ['eng']
+        
+        # 주요 언어들만 사용
+        priority_langs = ['eng', 'kor', 'jpn', 'chi_sim_vert']
+        self.active_languages = [lang for lang in priority_langs if lang in self.available_languages]
+        self.lang_string = '+'.join(self.active_languages)
+        
+        print(f"활성화된 언어: {self.active_languages}")
+        
+        self.previous_texts = set()
+        self.running = False
+        self.extracted_count = 0
+        self.current_task = None
+        self.selected_region = None
+        
+    def capture_screen(self, region=None):
+        """화면 캡처"""
+        try:
+            screenshot = ImageGrab.grab(bbox=region)
+            return screenshot
+        except Exception as e:
+            print(f"화면 캡처 오류: {e}")
+            return None
+    
+    def enhance_image(self, image):
+        """PIL을 사용한 이미지 향상"""
+        try:
+            if image is None:
+                return None
+            
+            # 크기 확대
+            width, height = image.size
+            if width > 0 and height > 0:
+                scale_factor = max(2, min(3, 800 // max(width, height)))
+                new_size = (width * scale_factor, height * scale_factor)
+                image = image.resize(new_size, Image.Resampling.LANCZOS)
+            
+            # 그레이스케일 변환
+            if image.mode != 'L':
+                image = image.convert('L')
+            
+            # 대비 향상
+            enhancer = ImageEnhance.Contrast(image)
+            image = enhancer.enhance(1.5)
+            
+            # 선명도 향상
+            enhancer = ImageEnhance.Sharpness(image)
+            image = enhancer.enhance(1.2)
+            
+            return image
+            
+        except Exception as e:
+            print(f"이미지 향상 오류: {e}")
+            return image
+    
+    def extract_text(self, image):
+        """텍스트 추출"""
+        if image is None:
+            return ""
+            
+        try:
+            # 이미지 향상
+            enhanced = self.enhance_image(image)
+            
+            if enhanced is None:
+                return ""
+            
+            # OCR 설정
+            config = '--oem 3 --psm 6'
+            
+            # OCR 실행
+            text = pytesseract.image_to_string(enhanced, lang=self.lang_string, config=config)
+            
+            return self.clean_text(text)
+            
+        except Exception as e:
+            print(f"OCR 오류: {e}")
+            return ""
+    
+    def clean_text(self, text):
+        """텍스트 정리"""
+        if not text:
+            return ""
+        
+        # 기본 정리
+        cleaned = text.strip()
+        cleaned = ' '.join(cleaned.split())
+        
+        # 너무 짧으면 제거
+        if len(cleaned) < 3:
+            return ""
+        
+        # 의미있는 문자 비율 확인
+        meaningful_chars = len(re.findall(r'[\w가-힣一-龯ㄱ-ㅎㅏ-ㅣ]', cleaned))
+        if len(cleaned) > 0 and meaningful_chars / len(cleaned) < 0.3:
+            return ""
+        
+        return cleaned
+    
+    def is_duplicate(self, text):
+        """중복 확인"""
+        text_hash = hash(text.lower().replace(' ', ''))
+        if text_hash in self.previous_texts:
+            return True
+        
+        if len(self.previous_texts) > 20:
+            self.previous_texts.clear()
+        
+        self.previous_texts.add(text_hash)
+        return False
+    
+    def save_text(self, text, filename=None):
+        """텍스트 저장"""
+        if not text or self.is_duplicate(text):
+            return False
+            
+        if filename is None:
+            desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+            filename = os.path.join(desktop, "background_extracted_texts.txt")
+        
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        try:
+            with open(filename, 'a', encoding='utf-8') as f:
+                f.write(f"\n[{timestamp}] 추출 #{self.extracted_count + 1}\n")
+                f.write(f"작업: {self.current_task}\n")
+                f.write(f"내용: {text}\n")
+                f.write("-" * 60 + "\n")
+            
+            self.extracted_count += 1
+            print(f"✅ [{self.extracted_count}] 저장: {text[:30]}{'...' if len(text) > 30 else ''}")
+            return True
+            
+        except Exception as e:
+            print(f"저장 오류: {e}")
+            return False
+    
+    def monitor_fullscreen(self):
+        """전체 화면 백그라운드 모니터링"""
+        self.current_task = "전체 화면 백그라운드"
+        self.running = True
+        
+        print(f"🔴 {self.current_task} 시작!")
+        
+        while self.running:
+            try:
+                screen = self.capture_screen()
+                
+                if screen:
+                    text = self.extract_text(screen)
+                    if text and len(text) >= 5:
+                        self.save_text(text)
+                
+                time.sleep(3)  # 3초 간격
+                
+            except Exception as e:
+                print(f"❌ 모니터링 오류: {e}")
+                time.sleep(3)
+        
+        print(f"🟢 {self.current_task} 종료 - 총 {self.extracted_count}개 추출")
+    
+    def monitor_region(self, region):
+        """영역 모니터링"""
+        self.current_task = f"영역 선택 {region}"
+        self.running = True
+        self.selected_region = region
+        
+        print(f"🔴 {self.current_task} 시작!")
+        
+        while self.running:
+            try:
+                screen = self.capture_screen(region)
+                
+                if screen:
+                    text = self.extract_text(screen)
+                    if text and len(text) >= 5:
+                        self.save_text(text)
+                
+                time.sleep(2)  # 2초 간격
+                
+            except Exception as e:
+                print(f"❌ 모니터링 오류: {e}")
+                time.sleep(2)
+        
+        print(f"🟢 {self.current_task} 종료 - 총 {self.extracted_count}개 추출")
+    
+    def monitor_mouse_area(self, size=200):
+        """마우스 주변 모니터링"""
+        import pyautogui
+        
+        self.current_task = f"마우스 추적 ({size}px)"
+        self.running = True
+        
+        print(f"🔴 {self.current_task} 시작!")
+        
+        while self.running:
+            try:
+                mouse_x, mouse_y = pyautogui.position()
+                half_size = size // 2
+                x1 = max(0, mouse_x - half_size)
+                y1 = max(0, mouse_y - half_size)
+                x2 = mouse_x + half_size
+                y2 = mouse_y + half_size
+                
+                region = (x1, y1, x2, y2)
+                screen = self.capture_screen(region)
+                
+                if screen:
+                    text = self.extract_text(screen)
+                    if text and len(text) >= 3:
+                        self.save_text(text)
+                
+                time.sleep(1)  # 1초 간격
+                
+            except Exception as e:
+                print(f"❌ 모니터링 오류: {e}")
+                time.sleep(1)
+        
+        print(f"🟢 {self.current_task} 종료 - 총 {self.extracted_count}개 추출")
+    
+    def stop_monitoring(self):
+        """모니터링 중지"""
+        self.running = False
+        self.current_task = None
+    
+    def get_status(self):
+        """현재 상태 반환"""
+        return {
+            'running': self.running,
+            'task': self.current_task,
+            'count': self.extracted_count,
+            'languages': self.lang_string
+        }
+
+# Flask 웹서버
+app = Flask(__name__)
+extractor = BackgroundTextExtractor()
+background_thread = None
+
+# 웹 메뉴 HTML 템플릿 (컴팩트 버전)
+HTML_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>백그라운드 텍스트 추출기</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            font-family: Arial, sans-serif;
+            overflow: hidden;
+        }
+
+        .mini-panel {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            width: 200px;
+            height: 140px;
+            background: linear-gradient(45deg, #4CAF50, #45a049);
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            opacity: 0;
+            visibility: hidden;
+            transition: all 0.3s ease;
+            z-index: 9999;
+            border: 2px solid #fff;
+            font-size: 11px;
+        }
+
+        .mini-panel.show {
+            opacity: 0.9;
+            visibility: visible;
+        }
+
+        .mini-panel.recording {
+            background: linear-gradient(45deg, #f44336, #d32f2f);
+            animation: blink 1.5s infinite;
+        }
+
+        @keyframes blink {
+            0%, 50% { opacity: 0.9; }
+            25%, 75% { opacity: 0.6; }
+        }
+
+        .panel-header {
+            background: rgba(0,0,0,0.2);
+            color: white;
+            text-align: center;
+            padding: 4px;
+            border-radius: 10px 10px 0 0;
+            font-weight: bold;
+            font-size: 10px;
+            position: relative;
+        }
+
+        .status-icon {
+            position: absolute;
+            left: 8px;
+            top: 50%;
+            transform: translateY(-50%);
+            font-size: 12px;
+        }
+
+        .counter {
+            position: absolute;
+            right: 8px;
+            top: 50%;
+            transform: translateY(-50%);
+            font-size: 9px;
+            background: rgba(255,255,255,0.3);
+            padding: 2px 6px;
+            border-radius: 8px;
+        }
+
+        .quick-controls {
+            padding: 8px;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            grid-template-rows: 1fr 1fr 1fr;
+            gap: 4px;
+            height: calc(100% - 30px);
+        }
+
+        .ctrl-btn {
+            background: rgba(255,255,255,0.25);
+            border: 1px solid rgba(255,255,255,0.4);
+            color: white;
+            border-radius: 6px;
+            font-size: 9px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 2px;
+            line-height: 1.1;
+        }
+
+        .ctrl-btn:hover {
+            background: rgba(255,255,255,0.4);
+            transform: scale(1.05);
+        }
+
+        .ctrl-btn.disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+            pointer-events: none;
+        }
+
+        .ctrl-btn.wide {
+            grid-column: 1 / -1;
+        }
+
+        .ctrl-btn.stop {
+            background: rgba(255,255,255,0.9);
+            color: #f44336;
+            font-size: 10px;
+        }
+
+        .trigger-zone {
+            position: fixed;
+            top: 10px;
+            right: 10px;
+            width: 220px;
+            height: 160px;
+            z-index: 9998;
+            background: transparent;
+        }
+    </style>
+</head>
+<body>
+    <div class="trigger-zone" id="triggerZone"></div>
+
+    <div class="mini-panel" id="miniPanel">
+        <div class="panel-header">
+            <span class="status-icon" id="statusIcon">🟢</span>
+            <span id="headerText">텍스트 추출기</span>
+            <span class="counter" id="counter">0개</span>
+        </div>
+        
+        <div class="quick-controls">
+            <button class="ctrl-btn" id="btn1" onclick="startTask(1)">
+                🖥️<br>전체
+            </button>
+            <button class="ctrl-btn" id="btn2" onclick="startTask(2)">
+                📱<br>영역
+            </button>
+            <button class="ctrl-btn" id="btn3" onclick="startTask(3)">
+                🎯<br>추적
+            </button>
+            <button class="ctrl-btn" id="btn4" onclick="getStatus()">
+                📊<br>상태
+            </button>
+            <button class="ctrl-btn wide stop" id="stopBtn" onclick="stopTask()" style="display: none;">
+                ⏹️ 중지
+            </button>
+            <button class="ctrl-btn" id="btn5" onclick="showInfo()">
+                ℹ️<br>정보
+            </button>
+            <button class="ctrl-btn" id="btn6" onclick="exitApp()">
+                ❌<br>종료
+            </button>
+        </div>
+    </div>
+
+    <script>
+        let isActive = false;
+        let hideTimer = null;
+
+        // 마우스 감지
+        document.getElementById('triggerZone').addEventListener('mouseenter', showPanel);
+        document.getElementById('miniPanel').addEventListener('mouseenter', showPanel);
+        document.getElementById('miniPanel').addEventListener('mouseleave', scheduleHide);
+
+        function showPanel() {
+            document.getElementById('miniPanel').classList.add('show');
+            clearTimeout(hideTimer);
+            updateStatus();
+        }
+
+        function scheduleHide() {
+            hideTimer = setTimeout(() => {
+                document.getElementById('miniPanel').classList.remove('show');
+            }, 5000);
+        }
+
+        async function startTask(taskType) {
+            if (isActive) return;
+            
+            let endpoint = '';
+            let taskName = '';
+            
+            if (taskType === 1) {
+                endpoint = '/start_fullscreen';
+                taskName = '전체 화면';
+            } else if (taskType === 2) {
+                const coords = prompt('영역 좌표 입력 (x1,y1,x2,y2):\\n예: 100,50,800,400');
+                if (!coords) return;
+                
+                endpoint = '/start_region';
+                taskName = '영역 선택';
+                
+                try {
+                    const response = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({region: coords})
+                    });
+                    
+                    if (response.ok) {
+                        console.log(`🔴 ${taskName} 시작됨`);
+                        updateUI(true, taskName);
+                    }
+                } catch (error) {
+                    console.error('오류:', error);
+                }
+                return;
+            } else if (taskType === 3) {
+                endpoint = '/start_mouse';
+                taskName = '마우스 추적';
+            }
+            
+            try {
+                const response = await fetch(endpoint, {method: 'POST'});
+                if (response.ok) {
+                    console.log(`🔴 ${taskName} 시작됨`);
+                    updateUI(true, taskName);
+                }
+            } catch (error) {
+                console.error('오류:', error);
+            }
+        }
+
+        async function stopTask() {
+            try {
+                const response = await fetch('/stop', {method: 'POST'});
+                if (response.ok) {
+                    console.log('🟢 작업 중지됨');
+                    updateUI(false, '');
+                }
+            } catch (error) {
+                console.error('오류:', error);
+            }
+        }
+
+        async function updateStatus() {
+            try {
+                const response = await fetch('/status');
+                const status = await response.json();
+                
+                document.getElementById('counter').textContent = status.count + '개';
+                
+                if (status.running !== isActive) {
+                    updateUI(status.running, status.task || '');
+                }
+            } catch (error) {
+                console.error('상태 업데이트 오류:', error);
+            }
+        }
+
+        function updateUI(running, taskName) {
+            isActive = running;
+            const panel = document.getElementById('miniPanel');
+            const statusIcon = document.getElementById('statusIcon');
+            const headerText = document.getElementById('headerText');
+            const stopBtn = document.getElementById('stopBtn');
+            
+            if (running) {
+                panel.classList.add('recording');
+                statusIcon.textContent = '🔴';
+                headerText.textContent = taskName + ' 실행중';
+                stopBtn.style.display = 'block';
+                
+                ['btn1', 'btn2', 'btn3', 'btn5', 'btn6'].forEach(id => {
+                    document.getElementById(id).classList.add('disabled');
+                });
+            } else {
+                panel.classList.remove('recording');
+                statusIcon.textContent = '🟢';
+                headerText.textContent = '텍스트 추출기';
+                stopBtn.style.display = 'none';
+                
+                ['btn1', 'btn2', 'btn3', 'btn5', 'btn6'].forEach(id => {
+                    document.getElementById(id).classList.remove('disabled');
+                });
+            }
+        }
+
+        function showInfo() {
+            fetch('/status')
+                .then(response => response.json())
+                .then(status => {
+                    alert(`📊 상태 정보\\n\\n실행중: ${status.running ? '예' : '아니오'}\\n작업: ${status.task || '없음'}\\n추출 개수: ${status.count}개\\n언어: ${status.languages}`);
+                });
+        }
+
+        function exitApp() {
+            if (isActive && !confirm('작업이 실행 중입니다. 정말 종료하시겠습니까?')) return;
+            
+            fetch('/exit', {method: 'POST'})
+                .then(() => {
+                    window.close();
+                });
+        }
+
+        // 정기적으로 상태 업데이트
+        setInterval(updateStatus, 2000);
+
+        // 초기 표시
+        setTimeout(() => {
+            showPanel();
+            setTimeout(scheduleHide, 3000);
+        }, 500);
+    </script>
+</body>
+</html>
+'''
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+@app.route('/start_fullscreen', methods=['POST'])
+def start_fullscreen():
+    global background_thread
+    
+    if extractor.running:
+        return jsonify({'error': '이미 실행 중입니다'}), 400
+    
+    background_thread = threading.Thread(target=extractor.monitor_fullscreen, daemon=True)
+    background_thread.start()
+    
+    return jsonify({'status': 'started', 'task': '전체 화면 백그라운드'})
+
+@app.route('/start_region', methods=['POST'])
+def start_region():
+    global background_thread
+    
+    if extractor.running:
+        return jsonify({'error': '이미 실행 중입니다'}), 400
+    
+    data = request.get_json()
+    coords = data.get('region', '').split(',')
+    
+    if len(coords) != 4:
+        return jsonify({'error': '좌표 형식이 잘못되었습니다'}), 400
+    
+    try:
+        region = tuple(map(int, coords))
+        background_thread = threading.Thread(target=extractor.monitor_region, args=(region,), daemon=True)
+        background_thread.start()
+        
+        return jsonify({'status': 'started', 'task': f'영역 선택 {region}'})
+    except ValueError:
+        return jsonify({'error': '좌표는 숫자여야 합니다'}), 400
+
+@app.route('/start_mouse', methods=['POST'])
+def start_mouse():
+    global background_thread
+    
+    if extractor.running:
+        return jsonify({'error': '이미 실행 중입니다'}), 400
+    
+    background_thread = threading.Thread(target=extractor.monitor_mouse_area, daemon=True)
+    background_thread.start()
+    
+    return jsonify({'status': 'started', 'task': '마우스 추적'})
+
+@app.route('/stop', methods=['POST'])
+def stop():
+    extractor.stop_monitoring()
+    return jsonify({'status': 'stopped'})
+
+@app.route('/status')
+def status():
+    return jsonify(extractor.get_status())
+
+@app.route('/exit', methods=['POST'])
+def exit_app():
+    extractor.stop_monitoring()
+    return jsonify({'status': 'exiting'})
+
+def main():
+    print("=" * 50)
+    print("     백그라운드 텍스트 추출기 + 웹 메뉴")
+    print("=" * 50)
+    print("\n✅ 마우스 드래그 제거됨")
+    print("✅ 백그라운드 저장 활성화")
+    print("✅ 웹 메뉴 연동")
+    print("\n🌐 웹 브라우저가 자동으로 열립니다...")
+    print("🎛️ 마우스를 우측 상단으로 이동하면 메뉴가 나타납니다!")
+    print("🔴 빨간색: 녹화 중 | 🟢 녹색: 대기 중")
+    print("\n" + "=" * 50)
+    
+    # 웹브라우저 자동 열기
+    threading.Timer(1, lambda: webbrowser.open('http://127.0.0.1:5000')).start()
+    
+    # Flask 서버 실행
+    app.run(host='127.0.0.1', port=5000, debug=False, use_reloader=False)
+
+if __name__ == "__main__":
+    main()
